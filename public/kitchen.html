@@ -1,0 +1,184 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>廚房｜小森食堂</title>
+<link rel="stylesheet" href="tokens.css">
+<link rel="stylesheet" href="components.css">
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+<main class="kitchen">
+  <header><h1>廚房</h1><span id="clock"></span></header>
+  <div class="banner warn" id="offline" role="status">連線中斷，重新連線中</div>
+  <section>
+    <h2>待處理<span class="count" id="todoCount"></span></h2>
+    <div id="todo" class="ticket-grid" aria-live="polite"><div class="empty-row">載入中</div></div>
+  </section>
+  <section>
+    <h2>已完成<span class="count" id="doneCount"></span></h2>
+    <div id="done" class="ticket-grid"><div class="empty-row">載入中</div></div>
+  </section>
+</main>
+
+<dialog class="return-dialog" id="returnDialog" aria-labelledby="returnTitle">
+  <form method="dialog" id="returnForm" novalidate>
+    <h2 id="returnTitle">退回訂單</h2>
+    <label for="returnReason">退回原因（客人會看到）</label>
+    <textarea id="returnReason" maxlength="50" aria-describedby="returnErr"></textarea>
+    <div class="counter"><span id="reasonCount">0</span> / 50</div>
+    <div class="field-error" id="returnErr" role="alert">請填寫退回原因</div>
+    <div class="buttons">
+      <button type="button" class="btn secondary" id="returnCancel">取消</button>
+      <button type="submit" class="btn" id="returnConfirm">確認退回</button>
+    </div>
+  </form>
+</dialog>
+
+<script src="common.js"></script>
+<script>
+/* 廚房頁：每 5 秒向後端查一次訂單清單；按鈕把狀態往下推一步，或退回訂單 */
+
+const $ = (id) => document.getElementById(id);
+const state = {
+  active: [],
+  done: [],
+  busy: {},       // { 訂單編號: true }，送出中的卡片按鈕先停用
+  messages: {},   // { 訂單編號: 訊息 }，顯示在卡片上方
+  returningId: null,
+};
+
+// 一張訂單卡片
+function ticket(o) {
+  const s = STATUS_TEXT[o.status];
+  const msg = state.messages[o.id];
+  const busy = state.busy[o.id] ? 'disabled' : '';
+  const actions = s.action
+    ? `<div class="actions">
+        <button class="btn big" data-advance="${o.id}" data-to="${s.next}" ${busy}>${s.action}</button>
+        <button class="btn secondary" data-return="${o.id}" ${busy}>退回</button>
+      </div>`
+    : '';
+  return `<div class="card ticket ${o.status}" data-order="${o.id}">
+    ${msg ? `<div class="msg" role="alert">${escapeHtml(msg)}</div>` : ''}
+    <div class="top"><span class="table">${o.tableNo} 號桌</span><span class="badge ${o.status}">${s.label}</span></div>
+    <ul>${o.items.map((l) => `<li><span>${escapeHtml(l.name)}</span><span>×${l.qty}</span></li>`).join('')}</ul>
+    ${o.status === 'returned' ? `<div class="reason">退回原因：${escapeHtml(o.returnReason)}</div>` : ''}
+    <div class="top"><span class="time">#${o.id}・${timeText(o.createdAt)} 送出</span></div>
+    ${actions}
+  </div>`;
+}
+
+// 照目前記住的清單重畫兩個區塊
+function render() {
+  $('todo').innerHTML = state.active.length ? state.active.map(ticket).join('') : '<div class="empty-row">目前沒有待處理的訂單</div>';
+  $('done').innerHTML = state.done.length ? state.done.map(ticket).join('') : '<div class="empty-row">還沒有已完成的訂單</div>';
+  $('todoCount').textContent = state.active.length + ' 張';
+  $('doneCount').textContent = state.done.length + ' 張';
+}
+
+// 更新右上角的台灣時間
+function tickClock() {
+  $('clock').textContent = timeText(new Date().toISOString());
+}
+
+// 向後端讀一次清單；失敗時保留上一次的清單並顯示連線中斷
+async function refresh() {
+  try {
+    const data = await api('/api/kitchen/orders');
+    state.active = data.active;
+    state.done = data.done;
+    $('offline').classList.remove('show');
+    render();
+  } catch (_) {
+    $('offline').classList.add('show');
+  }
+}
+
+// 在某張卡片上顯示訊息，10 秒後自動消失
+function setMessage(id, text) {
+  state.messages[id] = text;
+  setTimeout(() => {
+    if (state.messages[id] === text) { delete state.messages[id]; render(); }
+  }, 10000);
+}
+
+// 送出一個會改訂單的請求；成功或失敗都重新讀清單
+async function changeOrder(id, request) {
+  state.busy[id] = true;
+  delete state.messages[id];
+  render();
+  try {
+    await request();
+  } catch (err) {
+    setMessage(id, err.status === 0 || err.status >= 500 ? '更新失敗，請再試一次' : err.message);
+  }
+  delete state.busy[id];
+  render();
+  await refresh();
+}
+
+// ── 退回視窗 ──
+const dialog = $('returnDialog');
+const reasonBox = $('returnReason');
+
+// 打開退回視窗
+function openReturn(id) {
+  state.returningId = id;
+  reasonBox.value = '';
+  reasonBox.classList.remove('error');
+  $('returnErr').classList.remove('show');
+  $('reasonCount').textContent = '0';
+  $('returnTitle').textContent = `退回訂單 #${id}`;
+  dialog.showModal();
+  reasonBox.focus();
+}
+
+reasonBox.addEventListener('input', () => {
+  $('reasonCount').textContent = [...reasonBox.value].length;
+  if (reasonBox.value.trim()) { reasonBox.classList.remove('error'); $('returnErr').classList.remove('show'); }
+});
+
+$('returnCancel').addEventListener('click', () => { state.returningId = null; dialog.close(); });
+
+$('returnForm').addEventListener('submit', (e) => {
+  e.preventDefault();
+  const reason = reasonBox.value.trim();
+  if (!reason) {                    // AC-12-3：沒填原因，不送出
+    reasonBox.classList.add('error');
+    $('returnErr').classList.add('show');
+    reasonBox.focus();
+    return;
+  }
+  const id = state.returningId;
+  state.returningId = null;
+  dialog.close();
+  changeOrder(id, () => api(`/api/orders/${id}/return`, { method: 'POST', body: { reason } }));
+});
+
+// ── 卡片上的按鈕 ──
+document.querySelector('.kitchen').addEventListener('click', (e) => {
+  const adv = e.target.closest('button[data-advance]');
+  if (adv) {
+    const id = Number(adv.dataset.advance);
+    const to = adv.dataset.to;
+    changeOrder(id, () => api(`/api/orders/${id}/status`, { method: 'PATCH', body: { to } }));
+    return;
+  }
+  const ret = e.target.closest('button[data-return]');
+  if (ret) openReturn(Number(ret.dataset.return));
+});
+
+tickClock();
+setInterval(tickClock, 15000);
+
+// 每 5 秒查一次；上一次查完才排下一次，避免重疊
+async function loop() {
+  await refresh();
+  setTimeout(loop, POLL_MS);
+}
+loop();
+</script>
+</body>
+</html>

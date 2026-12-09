@@ -1,0 +1,11 @@
+# 金鑰：只放在本機，不能上傳
+.env
+
+# 套件
+node_modules/
+
+# 測試報告
+test-results/
+playwright-report/
+blob-report/
+playwright/.cache/
